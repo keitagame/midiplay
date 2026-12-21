@@ -182,7 +182,7 @@ class Synth {
     this.low = ctx.createBiquadFilter();
     this.low.type = 'lowshelf'; this.low.frequency.value = 200; this.low.gain.value = 6;
     this.master.connect(this.low); this.low.connect(comp); comp.connect(ctx.destination);
-    this.bassBoost = 1.6; // ベース(GM 33〜40番)の持ち上げ(約+4dB)
+    this.bassBoost = 1; // ベース(GM 33〜40番)の持ち上げ(約+4dB)
     this.trim = new Array(16).fill(1); // パート別ミキサー(0〜1.5)
     this.ch = []; this.nodes = [];
     this.live = new Set();  // 鳴っているボイス(古い順)
