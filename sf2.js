@@ -145,196 +145,231 @@ class SF2 {
     return (p.regions = out);
   }
 
-  sample(i) {
+  sample(ctx, i) {
     if (this.cache[i]) return this.cache[i];
     const s = this.shdr[i], n = Math.max(1, s.end - s.start);
-    const data = new Float32Array(n), pcm = this.pcm, lsb = this.lsb;
-    for (let j = 0; j < n; j++) data[j] = ((pcm[s.start + j] || 0) + (lsb ? lsb[s.start + j] / 256 : 0)) / 32768;
-    return (this.cache[i] = { data, rate: clamp(s.rate, 8000, 96000), s });
+    const f = new Float32Array(n);
+    const pcm = this.pcm, lsb = this.lsb;
+    for (let j = 0; j < n; j++) {
+      const k = s.start + j;
+      f[j] = ((pcm[k] || 0) + (lsb ? lsb[k] / 256 : 0)) / 32768;
+    }
+    const rate = clamp(s.rate, 8000, 96000);
+    const b = ctx.createBuffer(1, n, rate);
+    b.copyToChannel(f, 0);
+    return (this.cache[i] = { b, rate, s });
   }
 }
 
-// 音声スレッドで全ボイスを1サンプルずつ合成する
-function sfWorklet() {
-  const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
-  registerProcessor('sf2', class extends AudioWorkletProcessor {
-    constructor() {
-      super();
-      this.smp = {}; this.q = []; this.v = [];
-      this.ch = Array.from({ length: 16 }, () => this.chan());
-      this.port.onmessage = ({ data: m }) => {
-        if (m.type === 'sample') this.smp[m.id] = m.data;
-        else if (m.type === 'clear') { this.smp = {}; this.v = []; this.q = []; }
-        else if (m.type === 'reset') { this.q = []; this.v.forEach(v => this.release(v, 0.05)); this.ch = this.ch.map(() => this.chan()); }
-        else if (m.type === 'stop') { this.q = []; this.v.forEach(v => this.release(v, 0.05)); }
-        else {
-          let i = this.q.length;
-          while (i && this.q[i - 1].t > m.t) i--;
-          this.q.splice(i, 0, m);
-        }
-      };
-    }
-    chan() { return { vol: 100, expr: 127, pan: 64, bend: 0, range: 2, sus: false, rpn: [127, 127], trim: 1, boost: 1 }; }
-    release(v, r) {
-      if (v.rel && !r) return;
-      v.rel = Math.exp(-11.5 / (Math.max(r || v.p.rel, 0.03) * sampleRate));
-    }
-    run(e) {
-      const c = this.ch[e.ch], mine = this.v.filter(v => v.ch === e.ch);
-      if (e.type === 'on') {
-        if (e.excl) mine.forEach(v => { if (v.p.excl === e.excl && v.born < currentFrame) this.release(v, 0.03); });
-        if (this.v.length >= 128) {
-          let k = 0;
-          const score = v => (v.rel ? 0 : v.held ? 10 : 20) + v.env;
-          this.v.forEach((v, i) => { if (score(v) < score(this.v[k])) k = i; });
-          this.v.splice(k, 1);
-        }
-        c.boost = e.boost;
-        this.v.push({ ch: e.ch, note: e.note, p: e, pos: e.start, n: 0, env: 0, rel: 0, off: false, held: false, born: currentFrame, z1: 0, z2: 0 });
-      } else if (e.type === 'off') {
-        mine.forEach(v => { if (v.note === e.a && !v.off) { v.off = true; if (c.sus) v.held = true; else this.release(v); } });
-      } else if (e.type === 'pc') c.boost = e.boost;
-      else if (e.type === 'bend') c.bend = (e.a - 8192) / 8192;
-      else if (e.type === 'trim') c.trim = e.a;
-      else if (e.type === 'cc') {
-        const n = e.a, x = e.b;
-        if (n === 7) c.vol = x;
-        else if (n === 10) c.pan = x;
-        else if (n === 11) c.expr = x;
-        else if (n === 64) { c.sus = x >= 64; if (!c.sus) mine.forEach(v => { if (v.held) this.release(v); }); }
-        else if (n === 101) c.rpn[0] = x;
-        else if (n === 100) c.rpn[1] = x;
-        else if (n === 6 && !c.rpn[0] && !c.rpn[1]) c.range = x;
-        else if (n === 120 || n === 123) mine.forEach(v => this.release(v));
-        else if (n === 121) { c.expr = 127; c.bend = 0; c.sus = false; }
-      }
-    }
-    process(inputs, [out]) {
-      const L = out[0], R = out[1] || out[0], len = L.length;
-      const end = currentTime + len / sampleRate;
-      while (this.q.length && this.q[0].t < end) this.run(this.q.shift());
-      this.v = this.v.filter(v => this.render(v, L, R, len));
-      return true;
-    }
-    // false を返したボイスは破棄する
-    render(v, L, R, len) {
-      const p = v.p, c = this.ch[v.ch], d = this.smp[p.id];
-      if (!d) return false;
-      const step = p.rate / sampleRate * Math.pow(2, (p.cents + c.bend * c.range * 100) / 1200);
-      const gain = (c.vol / 127) ** 2 * (c.expr / 127) ** 2 * c.trim * c.boost * p.peak;
-      const ang = (clamp(p.pan + (c.pan - 64) / 63, -1, 1) + 1) * Math.PI / 4;
-      const gl = Math.cos(ang) * gain, gr = Math.sin(ang) * gain;
-      let b0 = 0, a1 = 0, a2 = 0;
-      const f = p.filter;
-      if (f) {
-        let cents = f.fc;
-        if (f.env) {
-          const t = v.n / sampleRate - f.delay;
-          const k = t < 0 ? 0 : t < f.a ? t / f.a : t < f.a + f.h ? 1 : Math.max(f.s, 1 - (t - f.a - f.h) / f.d);
-          cents += f.env * k;
-        }
-        const hz = clamp(8.176 * Math.pow(2, Math.min(cents, 13500) / 1200), 20, sampleRate * 0.45);
-        const w = 2 * Math.PI * hz / sampleRate, al = Math.sin(w) / (2 * f.q), a0 = 1 + al;
-        b0 = (1 - Math.cos(w)) / 2 / a0; a1 = -2 * Math.cos(w) / a0; a2 = (1 - al) / a0;
-      }
-      for (let i = 0; i < len; i++) {
-        if (p.loop && v.pos >= p.le) v.pos = p.ls + (v.pos - p.ls) % (p.le - p.ls);
-        const j = v.pos | 0;
-        if (j >= d.length) return false;
-        const next = p.loop && j + 1 >= p.le ? p.ls : j + 1;
-        let x = d[j] + ((d[next] || 0) - d[j]) * (v.pos - j);
-        if (f) {
-          const y = b0 * x + v.z1;
-          v.z1 = 2 * b0 * x - a1 * y + v.z2;
-          v.z2 = b0 * x - a2 * y;
-          x = y;
-        }
-        if (v.rel) v.env *= v.rel;
-        else {
-          const t = v.n / sampleRate - p.delay;
-          if (t < 0) v.env = 0;
-          else if (t < p.a) v.env = t / p.a;
-          else if (t < p.a + p.h || !p.susCB) v.env = 1;
-          else v.env = Math.pow(10, -Math.min(p.susCB, (t - p.a - p.h) / p.dc * 1000) / 200);
-        }
-        if (!Number.isFinite(x)) return false;
-        L[i] += x * v.env * gl; R[i] += x * v.env * gr;
-        v.pos += step; v.n++;
-      }
-      // 聞こえなくなったら終了
-      return !(v.rel && v.env < 1e-5) && !(p.susCB >= 1000 && v.env < 1e-5 && v.n / sampleRate > p.delay + p.a);
-    }
-  });
+class Chan {
+  constructor() { this.reset(); }
+  reset() {
+    this.prog = 0; this.bank = 0; this.vol = 100; this.expr = 127; this.pan = 64;
+    this.bend = 0; this.range = 2; this.sus = false; this.rpn = [127, 127];
+    this.voices = new Set();
+  }
 }
 
 class Synth {
-  // AudioWorklet を読み込んでから使う
-  static async load(ctx) {
-    if (!ctx.audioWorklet) throw new Error('https か localhost で開いてください(AudioWorkletが使えません)');
-    const url = URL.createObjectURL(new Blob([`(${sfWorklet})()`], { type: 'text/javascript' }));
-    try { await ctx.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
-  }
   constructor(ctx) {
-    this.ctx = ctx; this._sf = null; this.sent = new Set();
-    this.node = new AudioWorkletNode(ctx, 'sf2', { numberOfInputs: 0, outputChannelCount: [2] });
+    this.ctx = ctx; this.sf = null;
     this.master = ctx.createGain();
-    this.low = ctx.createBiquadFilter();
-    this.low.type = 'lowshelf'; this.low.frequency.value = 200; this.low.gain.value = 6;
     const comp = ctx.createDynamicsCompressor();
+    // 既定値(-24dB / 12:1)は強く潰れてパート間のバランスが崩れるため、リミッター的に緩く設定
     comp.threshold.value = -6; comp.knee.value = 10; comp.ratio.value = 4;
     comp.attack.value = 0.003; comp.release.value = 0.25;
-    this.node.connect(this.master); this.master.connect(this.low); this.low.connect(comp); comp.connect(ctx.destination);
-    this.ch = Array.from({ length: 16 }, () => ({ bank: 0, prog: 0 }));
+    // 低音の調整(200Hz以下を持ち上げる)
+    this.low = ctx.createBiquadFilter();
+    this.low.type = 'lowshelf'; this.low.frequency.value = 200; this.low.gain.value = 6;
+    this.master.connect(this.low); this.low.connect(comp); comp.connect(ctx.destination);
+    this.bassBoost = 1.6; // ベース(GM 33〜40番)の持ち上げ(約+4dB)
+    this.trim = new Array(16).fill(1); // パート別ミキサー(0〜1.5)
+    this.ch = []; this.nodes = [];
+    this.live = new Set();  // 鳴っているボイス(古い順)
+    this.tails = new Set(); // 余韻(リリース中)のボイス
+    this.maxLive = 96; this.maxTails = 64;
+    this.slot = -1; this.slotCount = 0; this.slotKeys = new Set();
+    for (let i = 0; i < 16; i++) {
+      const g = ctx.createGain(), p = ctx.createStereoPanner();
+      g.connect(p); p.connect(this.master);
+      this.nodes.push({ g, p });
+      this.ch.push(new Chan());
+    }
   }
-  get sf() { return this._sf; }
-  set sf(x) {
-    if (x === this._sf) return;
-    this._sf = x; this.sent.clear(); this.post({ type: 'clear' });
-  }
-  post(m) { this.node.port.postMessage(m); }
   setBass(db) { this.low.gain.value = db; }
   setVolume(x) { this.master.gain.value = x; }
-  setTrim(ch, a) { this.post({ type: 'trim', ch, a, t: 0 }); }
-  chanApply() {}
-  reset() { this.ch.forEach(c => { c.bank = 0; c.prog = 0; }); this.post({ type: 'reset' }); }
-  stopAll() { this.post({ type: 'stop' }); }
-  boost(i) { const p = this.ch[i].prog; return i !== 9 && p >= 32 && p < 40 ? 1.6 : 1; }
-
-  handle(e, when) {
-    const c = this.ch[e.ch], t = when || 0;
-    if (e.type === 'on') return this.noteOn(e.ch, e.a, e.b, t);
-    if (e.type === 'pc') c.prog = e.a;
-    if (e.type === 'cc' && e.a === 0) c.bank = e.b;
-    this.post({ type: e.type, ch: e.ch, a: e.a, b: e.b, t, boost: this.boost(e.ch) });
+  setTrim(i, x) {
+    this.trim[i] = x;
+    const n = this.nodes[i].g.gain, now = this.ctx.currentTime;
+    n.cancelScheduledValues(now);
+    this.chanApply(i, now);
   }
 
-  noteOn(ch, note, vel, t) {
+  chanApply(i, when) {
+    if (when === null) return; // シーク中は状態だけ更新
+    const c = this.ch[i], n = this.nodes[i];
+    n.g.gain.setValueAtTime(Math.pow(c.vol / 127, 2) * Math.pow(c.expr / 127, 2) * this.trim[i] * (i !== 9 && c.prog >= 32 && c.prog < 40 ? this.bassBoost : 1), when);
+    n.p.pan.setValueAtTime(clamp((c.pan - 64) / 63, -1, 1), when);
+  }
+
+  // 全チャンネルの状態と音を初期化
+  reset() {
+    const now = this.ctx.currentTime;
+    this.stopAll(now);
+    this.ch.forEach((c, i) => { c.reset(); this.chanApply(i, now); });
+  }
+
+  stopAll(when) {
+    for (const c of this.ch) {
+      for (const v of [...c.voices]) this.release(v, when, 0.05);
+      c.voices.clear();
+    }
+  }
+
+  handle(e, when) {
+    const c = this.ch[e.ch];
+    switch (e.type) {
+      case 'on': this.noteOn(e.ch, e.a, e.b, when); break;
+      case 'off': this.noteOff(e.ch, e.a, when); break;
+      case 'pc': c.prog = e.a; this.chanApply(e.ch, when); break;
+      case 'bend':
+        c.bend = (e.a - 8192) / 8192;
+        if (when !== null) for (const v of c.voices) v.src.detune.setValueAtTime(v.cents + c.bend * c.range * 100, when);
+        break;
+      case 'cc': this.cc(e.ch, e.a, e.b, when); break;
+    }
+  }
+
+  cc(i, n, val, when) {
+    const c = this.ch[i];
+    switch (n) {
+      case 0: c.bank = val; break;
+      case 7: c.vol = val; this.chanApply(i, when); break;
+      case 10: c.pan = val; this.chanApply(i, when); break;
+      case 11: c.expr = val; this.chanApply(i, when); break;
+      case 64:
+        c.sus = val >= 64;
+        if (!c.sus) for (const v of [...c.voices]) if (v.held) this.release(v, when);
+        break;
+      case 101: c.rpn[0] = val; break;
+      case 100: c.rpn[1] = val; break;
+      case 6: if (c.rpn[0] === 0 && c.rpn[1] === 0) c.range = val; break;
+      case 120: case 123:
+        for (const v of [...c.voices]) this.release(v, when);
+        break;
+      case 121: c.expr = 127; c.bend = 0; c.sus = false; this.chanApply(i, when); break;
+    }
+  }
+
+  noteOn(i, note, vel, when) {
     if (!this.sf) return;
-    const c = this.ch[ch], preset = this.sf.find(ch === 9 ? 128 : c.bank, c.prog);
-    if (!preset) return;
-    for (const r of this.sf.regions(preset)) {
+    // 10msごとの発音数を制限し、同じ音の重なりは1つにする(ノードを作る前に間引く)
+    const slot = Math.floor(when * 100), key = i * 128 + note;
+    if (slot !== this.slot) { this.slot = slot; this.slotCount = 0; this.slotKeys.clear(); }
+    if (this.slotCount >= 24 || this.slotKeys.has(key)) return;
+    this.slotCount++; this.slotKeys.add(key);
+    const c = this.ch[i];
+    const p = this.sf.find(i === 9 ? 128 : c.bank, c.prog);
+    if (!p) return;
+    for (const r of this.sf.regions(p)) {
       if (note < r.k0 || note > r.k1 || vel < r.v0 || vel > r.v1) continue;
-      const g = r.g, sm = this.sf.sample(r.si), s = sm.s;
-      if (!this.sent.has(r.si)) { this.post({ type: 'sample', id: r.si, data: sm.data }); this.sent.add(r.si); }
-      const root = g.root >= 0 ? g.root : (s.pitch > 127 ? 60 : s.pitch);
-      const ls = s.sLoop - s.start + g[2] + g[45] * 32768, le = s.eLoop - s.start + g[3] + g[50] * 32768;
-      let att = g[48] * SF_ATTEN_SCALE + g[9] / 2;
-      for (const m of r.velMods) att += modCB(m, vel);
-      const kn = 60 - note;
-      let filter = null;
-      if (g[8] < 13500 || g[11]) {
-        filter = { fc: g[8], env: g[11], q: Math.pow(10, (clamp(g[9] / 10, 0, 24) - 3.01) / 20),
-          delay: tc(g[25]), a: tc(g[26]), h: tc(g[27]), d: tc(g[28]), s: 1 - clamp(g[29], 0, 1000) / 1000 };
+      this.voice(i, c, r, note, vel, when);
+    }
+    while (this.live.size > this.maxLive) {
+      let old;
+      for (const v of this.live) if (v.note >= 48 || v.c === this.ch[9]) { old = v; break; }
+      this.release(old || this.live.values().next().value, when, 0.03);
+    }
+  }
+
+  voice(i, c, r, note, vel, t) {
+    const ctx = this.ctx, g = r.g, sm = this.sf.sample(ctx, r.si), s = sm.s;
+    if (g.excl) for (const v of [...c.voices]) if (v.excl === g.excl) this.release(v, t, 0.03);
+
+    const src = ctx.createBufferSource();
+    src.buffer = sm.b;
+    const root = g.root >= 0 ? g.root : (s.pitch > 127 ? 60 : s.pitch);
+    const cents = (note - root) * g[56] + g[51] * 100 + g[52] + s.corr;
+    src.detune.value = cents + c.bend * c.range * 100;
+
+    const loopOn = (g.mode & 3) === 1 || (g.mode & 3) === 3;
+    if (loopOn) {
+      const ls = (s.sLoop - s.start + g[2] + g[45] * 32768) / sm.rate;
+      const le = (s.eLoop - s.start + g[3] + g[50] * 32768) / sm.rate;
+      if (le > ls) { src.loop = true; src.loopStart = ls; src.loopEnd = le; }
+    }
+
+    let tail = src;
+    const fc = g[8]; // velocity→Fcの既定モジュレータは弱音がこもるため適用しない
+    if (fc < 13500 || g[11]) {
+      const f = ctx.createBiquadFilter();
+      f.type = 'lowpass';
+      const hz = x => clamp(8.176 * tc(Math.min(x, 13500)), 20, 20000);
+      f.frequency.value = hz(fc);
+      if (g[11]) { // モジュレーションエンベロープでフィルターを開閉する
+        const t1 = t + tc(g[25]), t2 = t1 + tc(g[26]), t3 = t2 + tc(g[27]);
+        const s = 1 - clamp(g[29], 0, 1000) / 1000;
+        f.frequency.setValueAtTime(hz(fc), t1);
+        f.frequency.exponentialRampToValueAtTime(hz(fc + g[11]), t2);
+        f.frequency.setValueAtTime(hz(fc + g[11]), t3);
+        f.frequency.exponentialRampToValueAtTime(hz(fc + g[11] * s), t3 + Math.max(0.001, tc(g[28]) * (1 - s)));
       }
-      this.post({
-        type: 'on', ch, note, t, id: r.si, rate: sm.rate, filter, excl: g.excl, boost: this.boost(ch),
-        cents: (note - root) * g[56] + g[51] * 100 + g[52] + s.corr,
-        start: Math.max(0, g[0] + g[4] * 32768),
-        loop: ((g.mode & 3) === 1 || (g.mode & 3) === 3) && ls >= 0 && le > ls && le <= sm.data.length, ls, le,
-        peak: Math.pow(10, -clamp(att, 0, 1440) / 200), pan: clamp(g[17] / 500, -1, 1),
-        delay: tc(g[33]), a: Math.max(tc(g[34]), 0.003), h: tc(g[35] + g[39] * kn), dc: tc(g[36] + g[40] * kn),
-        susCB: clamp(g[37], 0, 1440), rel: tc(g[38]),
-      });
+      f.Q.value = clamp(g[9] / 10, 0, 96) - 3.01; // Web AudioのlowpassのQはdB単位
+      src.connect(f); tail = f;
+    }
+    const env = ctx.createGain();
+    tail.connect(env);
+    // 中央の音も必ずパンナーを通し、パート間の音量基準を揃える
+    const out = ctx.createStereoPanner();
+    out.pan.value = clamp(g[17] / 500, -1, 1);
+    env.connect(out);
+    out.connect(this.nodes[i].g);
+
+    // 音量エンベロープ (Delay / Attack / Hold / Decay / Sustain)
+    // initialAttenuation は EMU10K1 互換の 0.4 倍スケールで解釈する(FluidSynth等と同じ)。
+    // 等倍だと、減衰値の大きい音色(ピアノやサックス等)が極端に小さくなる。
+    let att = g[48] * SF_ATTEN_SCALE + g[9] / 2; // レゾナンス分はQの半分だけ下げる
+    for (const m of r.velMods) att += modCB(m, vel);
+    const peak = Math.pow(10, -clamp(att, 0, 1440) / 200);
+    const kn = 60 - note; // keynumToVolEnvHold/Decay (仕様 8.1.2: 1キーあたりのタイムセント)
+    const d = tc(g[33]), a = Math.max(tc(g[34]), 0.003), h = tc(g[35] + g[39] * kn), dc = tc(g[36] + g[40] * kn);
+    const susCB = clamp(g[37], 0, 1440), sus = Math.pow(10, -susCB / 200);
+    env.gain.setValueAtTime(0, t);
+    env.gain.setValueAtTime(0, t + d);
+    env.gain.linearRampToValueAtTime(peak, t + d + a);
+    // decay は「100dB下がる時間」= dc。サスティンレベルまでは dc * susCB/1000 秒でdB一定速度に減衰
+    env.gain.setValueAtTime(peak, t + d + a + h); // ホールド中は音量を保つ
+    if (susCB > 0) env.gain.exponentialRampToValueAtTime(peak * sus, t + d + a + h + dc * susCB / 1000);
+
+    const v = { c, src, env, note, cents, excl: g.excl, rel: tc(g[38]), held: false, off: false, done: false };
+    src.onended = () => { c.voices.delete(v); this.live.delete(v); this.tails.delete(v); try { out.disconnect(); } catch (e) {} };
+    src.start(t, Math.max(0, (g[0] + g[4] * 32768) / sm.rate));
+    c.voices.add(v); this.live.add(v);
+  }
+
+  noteOff(i, note, when) {
+    const c = this.ch[i];
+    for (const v of [...c.voices]) {
+      if (v.note !== note || v.off) continue;
+      v.off = true;
+      if (c.sus) v.held = true; else this.release(v, when);
+    }
+  }
+
+  release(v, when, forceRel) {
+    if (v.done) return;
+    v.done = true;
+    this.live.delete(v); this.tails.add(v);
+    const r = Math.max(forceRel || v.rel, 0.03), p = v.env.gain;
+    if (p.cancelAndHoldAtTime) p.cancelAndHoldAtTime(when); else p.cancelScheduledValues(when);
+    // release は「100dB下がる時間」= r。時定数 r/ln(1e5) で dB 一定速度になる
+    p.setTargetAtTime(0, when, r / 11.5);
+    try { v.src.stop(when + r + 0.05); } catch (e) {}
+    // 余韻が溜まりすぎたら古いものから打ち切る
+    while (this.tails.size > this.maxTails) {
+      const old = this.tails.values().next().value;
+      this.tails.delete(old); old.c.voices.delete(old);
+      try { old.src.stop(when + 0.01); } catch (e) {}
     }
   }
 }

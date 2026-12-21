@@ -67,7 +67,7 @@ button:focus-visible, input:focus-visible { outline: 3px solid var(--accent); ou
 <script>
 const $ = id => document.getElementById(id);
 let sf = null, ctx = null, synth = null;
-let playing = false, pos = 0, idx = 0, t0 = 0;
+let playing = false, pos = 0, idx = 0, t0 = 0, timer = 0;
 let used = [], lo = 36, hi = 96;
 
 const fmt = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
@@ -81,17 +81,10 @@ function refresh() {
   $('play').textContent = playing ? '一時停止' : '再生';
 }
 
-let loading = null;
-async function ensure() {
+function ensure() {
   if (!ctx) {
-    // 大きめのバッファで処理落ちによる途切れを防ぐ
-    ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'playback' });
-    loading = Synth.load(ctx);
-  }
-  const c = ctx;
-  try { await loading; } catch (e) { if (ctx === c) { ctx = null; synth = null; } say(e.message, true); throw e; }
-  if (!synth || synth.ctx !== c) {
-    synth = new Synth(c);
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    synth = new Synth(ctx);
     synth.setVolume($('vol').value / 100);
     synth.setBass(+$('bass').value);
   }
@@ -102,6 +95,7 @@ async function ensure() {
 $('sfInput').addEventListener('change', async e => {
   const f = e.target.files[0];
   if (!f) return;
+  stop();
   say('SF2を読み込み中…');
   try {
     sf = new SF2(await f.arrayBuffer());
@@ -136,73 +130,141 @@ $('midInput').addEventListener('change', async e => {
   refresh(); draw();
 });
 
-// ---- シーケンサー ----
-function prepare(p) {
-  synth.reset();
-  const ev = midiData.events;
-  const ctl = midiData.ctl;
-  for (let i = 0; i < ctl.length && ctl[i].t < p; i++) synth.handle(ctl[i], null);
-  for (let i = 0; i < 16; i++) synth.chanApply(i, ctx.currentTime);
-  let a = 0, b = ev.length;
-  while (a < b) { const m = (a + b) >> 1; if (ev[m].t < p) a = m + 1; else b = m; }
-  idx = a;
+// ---- シーケンサー(先読みレンダリング) ----
+// 曲を CHUNK 秒ずつ OfflineAudioContext で音声にしておき、再生側はそれを並べて鳴らすだけにする
+const CHUNK = 8, PRE = 32, AHEAD = 60; // 区切り / 再生前に作る秒数 / 再生中に保つ秒数
+let gen = 0, rendered = 0, started = false;
+const sources = new Set();
+
+const lower = (l, t) => {
+  let a = 0, b = l.length;
+  while (a < b) { const m = (a + b) >> 1; if (l[m].t < t) a = m + 1; else b = m; }
+  return a;
+};
+
+// a秒以降に始まる CHUNK 秒分のノートを、余韻まで含めて音声にする
+async function render(a) {
+  const { events, ctl, notes, pedals } = midiData, b = a + CHUNK;
+  let end = b;
+  for (let i = lower(notes, a); i < notes.length && notes[i].t < b; i++) {
+    const n = notes[i];
+    let e = n.end;
+    const p = pedals[n.ch], j = lower(p, e);
+    if (j > 0 && p[j - 1].b >= 64) { // ペダルで伸びる分
+      let k = j;
+      while (k < p.length && p[k].b >= 64) k++;
+      e = k < p.length ? p[k].t : midiData.duration;
+    }
+    end = Math.max(end, e);
+  }
+  const rate = ctx.sampleRate;
+  const off = new OfflineAudioContext(2, Math.ceil((end - a + 3) * rate), rate);
+  const s = new Synth(off);
+  s.sf = sf;
+  s.maxTails = Infinity;
+  s.master.disconnect(); // 低音とコンプは再生側でかける
+  s.master.connect(off.destination);
+  const first = lower(ctl, a);
+  for (let i = 0; i < first; i++) s.handle(ctl[i], null);
+  for (let i = 0; i < 16; i++) s.chanApply(i, 0);
+  for (let i = lower(events, a); i < events.length && events[i].t <= end; i++) {
+    const e = events[i];
+    if (e.type !== 'on' || e.t < b) s.handle(e, e.t - a);
+  }
+  return off.startRendering();
+}
+
+async function fill(id) {
+  try {
+    while (id === gen && rendered <= midiData.duration) {
+      if (started && rendered - (ctx.currentTime - t0) > AHEAD) {
+        await new Promise(r => setTimeout(r, 200));
+        continue;
+      }
+      const a = rendered, buf = await render(a);
+      if (id !== gen) return;
+      if (started) {
+        const late = ctx.currentTime + 0.05 - (t0 + a);
+        if (late > 0) t0 += late; // 間に合わないときは音を欠かさず後ろへずらす
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(synth.master);
+      src.onended = () => { sources.delete(src); src.disconnect(); };
+      sources.add(src);
+      rendered += CHUNK;
+      if (started) src.start(t0 + a);
+      else {
+        src.at = a;
+        if (rendered - pos >= PRE || rendered > midiData.duration) begin();
+        else say(`準備中… ${Math.round(rendered - pos)} / ${PRE}秒`);
+      }
+    }
+  } catch (err) {
+    if (id === gen) { pause(); say('音声の生成に失敗しました: ' + err.message, true); }
+  }
+}
+
+function begin() {
+  t0 = ctx.currentTime + 0.1 - pos;
+  started = true;
+  for (const src of sources) src.start(t0 + src.at);
+  say('再生中');
+  loop();
+}
+
+function halt() {
+  gen++;
+  clearInterval(timer);
+  for (const src of sources) {
+    src.onended = null;
+    try { src.stop(); } catch (e) {}
+    src.disconnect();
+  }
+  sources.clear();
+  started = false;
+}
+
+// 画面の楽器名用に、再生位置までの設定を反映する
+function syncState(t) {
+  if (!synth) return;
+  const c = midiData.ctl;
+  while (idx < c.length && c[idx].t <= t) synth.handle(c[idx++], null);
 }
 
 function tick() {
-  const ev = midiData.events, now = ctx.currentTime - t0, horizon = now + (document.hidden ? 1.5 : 0.15);
-  while (idx < ev.length && ev[idx].t <= horizon) {
-    const e = ev[idx++];
-    if (e.type === 'on' && e.t < now - 0.05) continue; // 遅れた音はまとめて鳴らさない
-    // 1つのイベントで失敗しても再生は続ける
-    try { synth.handle(e, Math.max(ctx.currentTime, t0 + e.t)); } catch (err) { console.warn(err); }
-  }
-  if (now > midiData.duration + 3) { stop(); }
+  if (!started) return;
+  const now = ctx.currentTime - t0;
+  syncState(now);
+  if (now > midiData.duration + 3) stop();
 }
 
-// ---- 監視: 音声が止まったら自動で復旧する ----
-let lastTime = -1, lastMove = 0;
-function watch() {
-  if (!playing) return;
-  if (ctx.state !== 'running') ctx.resume().catch(() => {});
-  const wall = performance.now();
-  if (ctx.currentTime !== lastTime) { lastTime = ctx.currentTime; lastMove = wall; }
-  else if (wall - lastMove > 2000) { lastMove = wall; restart(); return; }
-}
-
-// オーディオ装置ごと固まった場合は、作り直して同じ位置から再開する
-function restart() {
-  const at = Math.max(0, ctx.currentTime - t0);
-  playing = false;
-  ctx.close().catch(() => {});
-  ctx = null; synth = null; pos = at;
-  play();
-}
-
-// タイマーはWorkerで動かす(裏のタブでも間引かれにくい)
-const ticker = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), 25)'], { type: 'text/javascript' })));
-ticker.onmessage = () => { if (playing) { watch(); if (playing) tick(); } };
-// タップやタブ復帰のときにも再開を試みる
-for (const ev of ['pointerdown', 'keydown', 'visibilitychange']) {
-  document.addEventListener(ev, () => { if (playing && ctx.state !== 'running') ctx.resume(); });
+function startAt() {
+  synth.ch.forEach(c => c.reset());
+  idx = 0;
+  syncState(pos);
+  rendered = pos;
+  timer = setInterval(tick, 100);
+  say('準備中…');
+  fill(gen);
 }
 
 async function play() {
   if (!ready()) return;
+  playing = true; // 準備中の二重クリックを防ぐ
+  refresh();
   await ensure();
-  if (playing) return;
+  if (!playing) return;
+  halt();
   if (pos >= midiData.duration) pos = 0;
-  prepare(pos);
-  t0 = ctx.currentTime + 0.05 - pos;
-  playing = true;
-  lastTime = -1; lastMove = performance.now();
-  refresh(); loop();
+  startAt();
 }
 
 function pause() {
   if (!playing) return;
-  pos = Math.max(0, ctx.currentTime - t0);
+  if (started) pos = clamp(ctx.currentTime - t0, 0, midiData.duration);
   playing = false;
-  synth.stopAll(ctx.currentTime);
+  halt();
   refresh();
 }
 
@@ -214,7 +276,7 @@ function stop() {
 
 function seekTo(t) {
   pos = clamp(t, 0, midiData.duration);
-  if (playing) { prepare(pos); t0 = ctx.currentTime + 0.05 - pos; }
+  if (playing && synth) { halt(); startAt(); }
   draw();
 }
 
@@ -243,7 +305,7 @@ function buildChans() {
 
 function loop() {
   draw();
-  if (playing) requestAnimationFrame(loop);
+  if (playing && started) requestAnimationFrame(loop);
 }
 
 // 音程ごと(描画用)とチャンネルごと(点灯用)に区間をまとめる
@@ -265,6 +327,7 @@ function buildLanes() {
   chLanes = Array.from({ length: 16 }, () => []);
   const ctlEv = midiData.events.filter(e => e.type !== 'on' && e.type !== 'off');
   midiData.ctl = ctlEv;
+  midiData.pedals = Array.from({ length: 16 }, (_, c) => ctlEv.filter(e => e.ch === c && e.type === 'cc' && e.a === 64));
   for (const n of midiData.notes) { // notes は開始時刻順
     const l = lanes[n.note & 127], last = l[l.length - 1];
     let end = n.end;
@@ -288,7 +351,7 @@ function draw() {
   if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
   g2.fillStyle = '#141c26';
   g2.fillRect(0, 0, W, H);
-  const cur = playing ? Math.max(0, ctx.currentTime - t0) : pos;
+  const cur = playing && started ? Math.max(0, ctx.currentTime - t0) : pos;
   if (!midiData || !W) return;
 
   const win = 6, before = 1.2, rows = hi - lo + 1, rh = H / rows;
