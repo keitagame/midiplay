@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MIDI PLAYER</title>
+<style>
+:root {
+  --bg: #e8ebee; --ink: #1c2530; --sub: #5b6672; --line: #c5ccd3;
+  --accent: #0e6b62; --panel: #141c26;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; padding: 24px 16px 48px; background: var(--bg); color: var(--ink);
+  font: 15px/1.6 "Hiragino Sans", "Yu Gothic UI", "Noto Sans JP", sans-serif;
+}
+main { max-width: 880px; margin: 0 auto; }
+h1 { font-size: 22px; margin: 0 0 16px; letter-spacing: .04em; }
+.files { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 16px; }
+.files label { display: block; padding: 10px 12px; border: 1px solid var(--line); background: #f6f8f9; }
+.files b { display: block; font-size: 13px; }
+.files small { color: var(--sub); display: block; word-break: break-all; min-height: 1.6em; }
+.files input { width: 100%; margin-top: 4px; font-size: 13px; }
+#roll { width: 100%; height: 240px; display: block; background: var(--panel); }
+.bar { display: flex; align-items: center; gap: 12px; padding: 12px 0; flex-wrap: wrap; }
+button {
+  font: inherit; padding: 6px 18px; border: 1px solid var(--ink); background: var(--ink);
+  color: #fff; cursor: pointer; min-width: 84px;
+}
+button.alt { background: transparent; color: var(--ink); }
+button:disabled { opacity: .35; cursor: default; }
+button:focus-visible, input:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+#seek { flex: 1; min-width: 160px; accent-color: var(--accent); }
+#time { font-variant-numeric: tabular-nums; min-width: 6.5em; text-align: right; }
+.vol { display: flex; align-items: center; gap: 6px; color: var(--sub); font-size: 13px; }
+.vol input { accent-color: var(--accent); width: 90px; }
+#status { min-height: 1.6em; color: var(--sub); font-size: 13px; }
+#status.err { color: #b3261e; }
+#chans { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 4px 12px; margin-top: 8px; font-size: 13px; }
+#chans div { padding: 2px 8px; border-left: 4px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#chans div.on { background: #fff; }
+@media (max-width: 560px) { .files { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>MIDI PLAYER</h1>
+  <div class="files">
+    <label><b>サウンドフォント (.sf2)</b><small id="sfName">未選択</small><input type="file" id="sfInput" accept=".sf2"></label>
+    <label><b>MIDIファイル (.mid)</b><small id="midName">未選択</small><input type="file" id="midInput" accept=".mid,.midi"></label>
+  </div>
+  <canvas id="roll"></canvas>
+  <div class="bar">
+    <button id="play" disabled>再生</button>
+    <button id="stop" class="alt" disabled>停止</button>
+    <input type="range" id="seek" min="0" max="1000" value="0" disabled aria-label="再生位置">
+    <span id="time">0:00 / 0:00</span>
+    <span class="vol">音量 <input type="range" id="vol" min="0" max="100" value="60" aria-label="音量"></span>
+    <span class="vol">低音 <input type="range" id="bass" min="0" max="15" value="6" aria-label="低音"> <span id="bassDb">+6dB</span></span>
+  </div>
+  <div id="status">SF2とMIDIを選ぶと再生できます。</div>
+  <div id="chans"></div>
+</main>
+
+<script src="sf2.js"></script>
+<script src="midi.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let sf = null, ctx = null, synth = null;
+let playing = false, pos = 0, idx = 0, t0 = 0;
+let used = [], lo = 36, hi = 96;
+
+const fmt = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const say = (m, err) => { $('status').textContent = m; $('status').className = err ? 'err' : ''; };
+const ready = () => !!(sf && midiData);
+
+function refresh() {
+  $('play').disabled = !ready();
+  $('stop').disabled = !ready();
+  $('seek').disabled = !ready();
+  $('play').textContent = playing ? '一時停止' : '再生';
+}
+
+let loading = null;
+async function ensure() {
+  if (!ctx) {
+    // 大きめのバッファで処理落ちによる途切れを防ぐ
+    ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'playback' });
+    loading = Synth.load(ctx);
+  }
+  const c = ctx;
+  try { await loading; } catch (e) { if (ctx === c) { ctx = null; synth = null; } say(e.message, true); throw e; }
+  if (!synth || synth.ctx !== c) {
+    synth = new Synth(c);
+    synth.setVolume($('vol').value / 100);
+    synth.setBass(+$('bass').value);
+  }
+  synth.sf = sf;
+  return ctx.resume();
+}
+
+$('sfInput').addEventListener('change', async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  say('SF2を読み込み中…');
+  try {
+    sf = new SF2(await f.arrayBuffer());
+    if (synth) synth.sf = sf;
+    $('sfName').textContent = `${f.name}(${sf.name ? sf.name + '、' : ''}${sf.list.length}プリセット)`;
+    say('SF2を読み込みました。');
+  } catch (err) {
+    sf = null; $('sfName').textContent = '未選択'; say(err.message, true);
+  }
+  refresh();
+});
+
+$('midInput').addEventListener('change', async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  stop();
+  try {
+    midi(new DataView(await f.arrayBuffer()));
+    $('midName').textContent = `${f.name}(${fmt(midiData.duration)}、${midiData.notes.length}ノート)`;
+    used = [];
+    midiData.notes.forEach(n => used[n.ch] = true);
+    let mn = 127, mx = 0; // Math.min(...配列) はノートが多いと例外になる
+    for (const n of midiData.notes) { if (n.note < mn) mn = n.note; if (n.note > mx) mx = n.note; }
+    lo = Math.max(0, mn - 1); hi = Math.min(127, mx + 1);
+    if (hi - lo < 24) hi = lo + 24;
+    buildLanes();
+    buildChans();
+    say('MIDIを読み込みました。');
+  } catch (err) {
+    midiData = null; $('midName').textContent = '未選択'; say(err.message, true);
+  }
+  refresh(); draw();
+});
+
+// ---- シーケンサー ----
+function prepare(p) {
+  synth.reset();
+  const ev = midiData.events;
+  const ctl = midiData.ctl;
+  for (let i = 0; i < ctl.length && ctl[i].t < p; i++) synth.handle(ctl[i], null);
+  for (let i = 0; i < 16; i++) synth.chanApply(i, ctx.currentTime);
+  let a = 0, b = ev.length;
+  while (a < b) { const m = (a + b) >> 1; if (ev[m].t < p) a = m + 1; else b = m; }
+  idx = a;
+}
+
+function tick() {
+  const ev = midiData.events, now = ctx.currentTime - t0, horizon = now + (document.hidden ? 1.5 : 0.15);
+  while (idx < ev.length && ev[idx].t <= horizon) {
+    const e = ev[idx++];
+    if (e.type === 'on' && e.t < now - 0.05) continue; // 遅れた音はまとめて鳴らさない
+    // 1つのイベントで失敗しても再生は続ける
+    try { synth.handle(e, Math.max(ctx.currentTime, t0 + e.t)); } catch (err) { console.warn(err); }
+  }
+  if (now > midiData.duration + 3) { stop(); }
+}
+
+// ---- 監視: 音声が止まったら自動で復旧する ----
+let lastTime = -1, lastMove = 0;
+function watch() {
+  if (!playing) return;
+  if (ctx.state !== 'running') ctx.resume().catch(() => {});
+  const wall = performance.now();
+  if (ctx.currentTime !== lastTime) { lastTime = ctx.currentTime; lastMove = wall; }
+  else if (wall - lastMove > 2000) { lastMove = wall; restart(); return; }
+}
+
+// オーディオ装置ごと固まった場合は、作り直して同じ位置から再開する
+function restart() {
+  const at = Math.max(0, ctx.currentTime - t0);
+  playing = false;
+  ctx.close().catch(() => {});
+  ctx = null; synth = null; pos = at;
+  play();
+}
+
+// タイマーはWorkerで動かす(裏のタブでも間引かれにくい)
+const ticker = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), 25)'], { type: 'text/javascript' })));
+ticker.onmessage = () => { if (playing) { watch(); if (playing) tick(); } };
+// タップやタブ復帰のときにも再開を試みる
+for (const ev of ['pointerdown', 'keydown', 'visibilitychange']) {
+  document.addEventListener(ev, () => { if (playing && ctx.state !== 'running') ctx.resume(); });
+}
+
+async function play() {
+  if (!ready()) return;
+  await ensure();
+  if (playing) return;
+  if (pos >= midiData.duration) pos = 0;
+  prepare(pos);
+  t0 = ctx.currentTime + 0.05 - pos;
+  playing = true;
+  lastTime = -1; lastMove = performance.now();
+  refresh(); loop();
+}
+
+function pause() {
+  if (!playing) return;
+  pos = Math.max(0, ctx.currentTime - t0);
+  playing = false;
+  synth.stopAll(ctx.currentTime);
+  refresh();
+}
+
+function stop() {
+  if (playing) pause();
+  pos = 0;
+  refresh(); draw();
+}
+
+function seekTo(t) {
+  pos = clamp(t, 0, midiData.duration);
+  if (playing) { prepare(pos); t0 = ctx.currentTime + 0.05 - pos; }
+  draw();
+}
+
+$('play').onclick = () => playing ? pause() : play();
+$('stop').onclick = stop;
+$('seek').oninput = e => seekTo(e.target.value / 1000 * midiData.duration);
+$('bass').oninput = e => { $('bassDb').textContent = `+${e.target.value}dB`; if (synth) synth.setBass(+e.target.value); };
+$('vol').oninput = e => { if (synth) synth.setVolume(e.target.value / 100); };
+
+// ---- 描画 ----
+const cv = $('roll'), g2 = cv.getContext('2d');
+let chanEls = [];
+
+function buildChans() {
+  const box = $('chans');
+  box.innerHTML = '';
+  chanEls = [];
+  used.forEach((u, i) => {
+    if (!u) return;
+    const d = document.createElement('div');
+    d.style.borderLeftColor = `hsl(${i * 47 % 360} 70% 45%)`;
+    box.appendChild(d);
+    chanEls[i] = { d, text: '' };
+  });
+}
+
+function loop() {
+  draw();
+  if (playing) requestAnimationFrame(loop);
+}
+
+// 音程ごと(描画用)とチャンネルごと(点灯用)に区間をまとめる
+let lanes = [], chLanes = [];
+const img = document.createElement('canvas'), ig = img.getContext('2d');
+let pix = null, pix32 = null;
+
+// 色は先に計算しておく(0xAABBGGRR)
+const rgb = (h, l) => {
+  const a = 0.7 * Math.min(l, 1 - l);
+  const f = n => { const k = (n + h / 30) % 12; return Math.round(255 * (l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)))); };
+  return (0xff000000 | f(4) << 16 | f(8) << 8 | f(0)) >>> 0;
+};
+const COL = Array.from({ length: 16 }, (_, c) => [rgb(c * 47 % 360, 0.52), rgb(c * 47 % 360, 0.75)]);
+const BG = 0xff261c14;
+
+function buildLanes() {
+  lanes = Array.from({ length: 128 }, () => []);
+  chLanes = Array.from({ length: 16 }, () => []);
+  const ctlEv = midiData.events.filter(e => e.type !== 'on' && e.type !== 'off');
+  midiData.ctl = ctlEv;
+  for (const n of midiData.notes) { // notes は開始時刻順
+    const l = lanes[n.note & 127], last = l[l.length - 1];
+    let end = n.end;
+    if (last && last.end > n.t) { end = Math.max(end, last.end); last.end = n.t; }
+    l.push({ t: n.t, end, ch: n.ch });
+    const c = chLanes[n.ch], p = c[c.length - 1];
+    if (p && n.t <= p.end) p.end = Math.max(p.end, n.end); else c.push({ t: n.t, end: n.end });
+  }
+}
+
+// end > t となる最初の区間(区間は重ならないので二分探索できる)
+function find(l, t, from = 0) {
+  let a = from, b = l.length;
+  while (a < b) { const m = (a + b) >> 1; if (l[m].end <= t) a = m + 1; else b = m; }
+  return a;
+}
+
+function draw() {
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.round(cv.clientWidth * dpr), H = Math.round(cv.clientHeight * dpr);
+  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+  g2.fillStyle = '#141c26';
+  g2.fillRect(0, 0, W, H);
+  const cur = playing ? Math.max(0, ctx.currentTime - t0) : pos;
+  if (!midiData || !W) return;
+
+  const win = 6, before = 1.2, rows = hi - lo + 1, rh = H / rows;
+  const x = t => (t - (cur - before)) / win * W;
+
+  // 1段=1pxの小さい画像に塗って拡大する。処理量は画面サイズで頭打ちになる
+  const cols = Math.min(cv.clientWidth, 960);
+  if (img.width !== cols || img.height !== rows) {
+    img.width = cols; img.height = rows;
+    pix = ig.createImageData(cols, rows); pix32 = new Uint32Array(pix.data.buffer);
+  }
+  pix32.fill(BG);
+  const start = cur - before, spp = win / cols;
+  for (let note = lo; note <= hi; note++) {
+    const l = lanes[note], row = (hi - note) * cols;
+    let i = find(l, start), px = 0;
+    while (i < l.length && px < cols) {
+      const s = l[i];
+      const a = Math.max(px, Math.floor((s.t - start) / spp));
+      if (a >= cols) break;
+      const b = Math.min(cols, Math.max(a + 1, Math.floor((s.end - start) / spp) - 1));
+      pix32.fill(COL[s.ch][s.t <= cur && cur < s.end ? 1 : 0], row + a, row + b);
+      px = b;
+      i = find(l, start + px * spp, i + 1); // 同じピクセルに埋もれる音は飛ばす
+    }
+  }
+  ig.putImageData(pix, 0, 0);
+  g2.imageSmoothingEnabled = false;
+  g2.drawImage(img, 0, 0, W, H);
+  g2.fillStyle = '#141c26';
+  if (rh >= 3) for (let r = 1; r < rows; r++) g2.fillRect(0, Math.round(r * rh), W, 1);
+
+  const active = chLanes.map(l => { const i = find(l, cur); return i < l.length && l[i].t <= cur; });
+  g2.fillStyle = '#fff';
+  g2.fillRect(x(cur), 0, 1.5 * dpr, H);
+
+  $('time').textContent = `${fmt(cur)} / ${fmt(midiData.duration)}`;
+  if (document.activeElement !== $('seek')) $('seek').value = cur / (midiData.duration || 1) * 1000;
+
+  chanEls.forEach((el, i) => {
+    if (!el) return;
+    let name = '';
+    if (sf) {
+      const c = synth ? synth.ch[i] : { bank: 0, prog: 0 };
+      const p = sf.find(i === 9 ? 128 : c.bank, c.prog);
+      name = p ? p.name : '';
+    }
+    const text = `${i + 1}: ${name}`;
+    if (el.text !== text) { el.d.textContent = text; el.text = text; }
+    el.d.className = active[i] ? 'on' : '';
+  });
+}
+
+window.addEventListener('resize', draw);
+draw();
+</script>
+</body>
+</html>
