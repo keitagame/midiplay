@@ -3,7 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>MIDI PLAYER</title>
+<title>MIDIプレイヤー｜ブラウザで.midを無料再生(SF2サウンドフォント対応)</title>
+<meta name="description" content="インストール不要の無料オンラインMIDIプレイヤー。MIDIファイル(.mid)を選ぶだけでGM音源のSF2を使ってブラウザで再生。ピアノロール表示、好きなサウンドフォントへの差し替えにも対応。">
+<meta name="robots" content="index,follow">
+<meta property="og:type" content="website">
+<meta property="og:title" content="MIDIプレイヤー｜ブラウザで.midを無料再生(SF2サウンドフォント対応)">
+<meta property="og:description" content="インストール不要の無料オンラインMIDIプレイヤー。MIDIファイル(.mid)を選ぶだけでGM音源のSF2を使ってブラウザで再生。ピアノロール表示、好きなサウンドフォントへの差し替えにも対応。">
+<meta name="twitter:card" content="summary">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"WebApplication","name":"MIDIプレイヤー","alternateName":["MIDI PLAYER","SF2 MIDI Player"],"description":"インストール不要の無料オンラインMIDIプレイヤー。MIDIファイル(.mid)を選ぶだけでGM音源のSF2を使ってブラウザで再生。ピアノロール表示、好きなサウンドフォントへの差し替えにも対応。","applicationCategory":"MultimediaApplication","operatingSystem":"Web","inLanguage":"ja","offers":{"@type":"Offer","price":"0","priceCurrency":"JPY"}}
+</script>
 <style>
 :root {
   --bg: #e8ebee; --ink: #1c2530; --sub: #5b6672; --line: #c5ccd3;
@@ -39,14 +48,16 @@ button:focus-visible, input:focus-visible { outline: 3px solid var(--accent); ou
 #chans { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 4px 12px; margin-top: 8px; font-size: 13px; }
 #chans div { padding: 2px 8px; border-left: 4px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #chans div.on { background: #fff; }
+.about { margin-top: 32px; border-top: 1px solid var(--line); color: var(--sub); font-size: 13px; }
+.about h2 { font-size: 15px; color: var(--ink); }
 @media (max-width: 560px) { .files { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
 <main>
-  <h1>MIDI PLAYER</h1>
+  <h1>MIDIプレイヤー</h1>
   <div class="files">
-    <label><b>サウンドフォント (.sf2)</b><small id="sfName">未選択</small><input type="file" id="sfInput" accept=".sf2"></label>
+    <label><b>サウンドフォント (.sf2)</b><small id="sfName">GM.sf2(標準)</small><input type="file" id="sfInput" accept=".sf2"></label>
     <label><b>MIDIファイル (.mid)</b><small id="midName">未選択</small><input type="file" id="midInput" accept=".mid,.midi"></label>
   </div>
   <canvas id="roll"></canvas>
@@ -58,8 +69,13 @@ button:focus-visible, input:focus-visible { outline: 3px solid var(--accent); ou
     <span class="vol">音量 <input type="range" id="vol" min="0" max="100" value="60" aria-label="音量"></span>
     <span class="vol">低音 <input type="range" id="bass" min="0" max="15" value="6" aria-label="低音"> <span id="bassDb">+6dB</span></span>
   </div>
-  <div id="status">SF2とMIDIを選ぶと再生できます。</div>
+  <div id="status">MIDIファイルを選ぶと再生できます。</div>
   <div id="chans"></div>
+  <section class="about">
+    <h2>ブラウザで使える無料のMIDIプレイヤー</h2>
+    <p>インストールや登録は不要です。MIDIファイル(.mid / .midi)を選ぶと、GM音源のサウンドフォントで再生し、ピアノロールで演奏を表示します。</p>
+    <p>手持ちのサウンドフォント(.sf2)に差し替えて、音色を変えて聴くこともできます。選んだファイルはブラウザ内で処理されます。</p>
+  </section>
 </main>
 
 <script src="sf2.js"></script>
@@ -92,20 +108,64 @@ function ensure() {
   return ctx.resume();
 }
 
+// ---- サウンドフォント ----
+const DEFAULT_SF = 'GM.sf2'; // 別サーバーに置く場合はURLに変える(CORS許可が必要)
+let sfReq = 0; // 後から始めた読み込みを優先する
+
+function useSF(buf, label) {
+  const next = new SF2(buf); // 失敗したら今のSF2を残す
+  stop();
+  sf = next;
+  if (synth) synth.sf = sf;
+  $('sfName').textContent = `${label}(${sf.name ? sf.name + '、' : ''}${sf.list.length}プリセット)`;
+  say(midiData ? '再生できます。' : 'MIDIファイルを選ぶと再生できます。');
+  refresh(); draw();
+}
+
+async function download(url, id) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.body) return res.arrayBuffer();
+  const total = +res.headers.get('Content-Length') || 0, reader = res.body.getReader(), parts = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (id !== sfReq) { reader.cancel(); return null; }
+    if (done) break;
+    parts.push(value);
+    got += value.length;
+    const mb = (got / 1048576).toFixed(1);
+    // 圧縮転送では Content-Length と受信量が合わないので、超えたら%を出さない
+    say(total && got <= total ? `GM.sf2を読み込み中… ${Math.floor(got / total * 100)}%` : `GM.sf2を読み込み中… ${mb}MB`);
+  }
+  return new Blob(parts).arrayBuffer();
+}
+
+async function loadDefault() {
+  const id = ++sfReq;
+  say('GM.sf2を読み込み中…');
+  try {
+    const buf = await download(DEFAULT_SF, id);
+    if (buf && id === sfReq) useSF(buf, 'GM.sf2');
+  } catch (err) {
+    if (id !== sfReq) return;
+    $('sfName').textContent = '未選択';
+    say(`GM.sf2を読み込めませんでした(${err.message})。.sf2ファイルを選んでください。`, true);
+  }
+}
+
 $('sfInput').addEventListener('change', async e => {
   const f = e.target.files[0];
   if (!f) return;
-  stop();
+  const id = ++sfReq;
   say('SF2を読み込み中…');
   try {
-    sf = new SF2(await f.arrayBuffer());
-    if (synth) synth.sf = sf;
-    $('sfName').textContent = `${f.name}(${sf.name ? sf.name + '、' : ''}${sf.list.length}プリセット)`;
-    say('SF2を読み込みました。');
+    const buf = await f.arrayBuffer();
+    if (id === sfReq) useSF(buf, f.name);
   } catch (err) {
-    sf = null; $('sfName').textContent = '未選択'; say(err.message, true);
+    say(err.message, true);
+    if (!sf) $('sfName').textContent = '未選択';
   }
-  refresh();
 });
 
 $('midInput').addEventListener('change', async e => {
@@ -123,7 +183,7 @@ $('midInput').addEventListener('change', async e => {
     if (hi - lo < 24) hi = lo + 24;
     buildLanes();
     buildChans();
-    say('MIDIを読み込みました。');
+    say(sf ? 'MIDIを読み込みました。' : 'MIDIを読み込みました。サウンドフォントの準備を待っています…');
   } catch (err) {
     midiData = null; $('midName').textContent = '未選択'; say(err.message, true);
   }
@@ -132,7 +192,7 @@ $('midInput').addEventListener('change', async e => {
 
 // ---- シーケンサー(先読みレンダリング) ----
 // 曲を CHUNK 秒ずつ OfflineAudioContext で音声にしておき、再生側はそれを並べて鳴らすだけにする
-const CHUNK = 8, PRE = 32, AHEAD = 60; // 区切り / 再生前に作る秒数 / 再生中に保つ秒数
+const CHUNK = 4, PRE = 16, AHEAD = 16; // 区切り / 再生前に作る秒数 / 再生中に保つ秒数
 let gen = 0, rendered = 0, started = false;
 const sources = new Set();
 
@@ -407,6 +467,7 @@ function draw() {
 
 window.addEventListener('resize', draw);
 draw();
+loadDefault();
 </script>
 </body>
 </html>
