@@ -6,7 +6,7 @@
 <title>MIDI PLAYER WEB</title>
 <style>
   #chanWrap { overflow-x: auto; }
-  #chans { border-collapse: collapse; white-space: nowrap; font-size: 11px; line-height: 1.2; }
+  #chans { border:1px solid black; white-space: nowrap; font-size: 11px; line-height: 1.2; }
   #chans th, #chans td { border: 1px solid #000; padding: 0 4px; text-align: left; }
   #chans th { background: #f4f4f4; }
   #chans tr.on { background: #eef6ff; }
@@ -15,6 +15,7 @@
   #chans .num { width: 28px; text-align: right; font-variant-numeric: tabular-nums; }
   #chans .bend { width: 84px; }
   #chans .notes { width: 220px; min-width: 220px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+  #chans td:nth-child(3) { width: 110px; min-width: 110px; max-width: 110px; overflow: hidden; text-overflow: ellipsis; }
 </style>
 </head>
 <body>
@@ -501,7 +502,7 @@ function draw() {
       name = p ? p.name : '';
     }
     if (el.text !== name) {
-      el.tdName.textContent = name;
+      el.tdName.textContent = el.tdName.title = name;
       el.text = name;
     }
     const c = view[i];
